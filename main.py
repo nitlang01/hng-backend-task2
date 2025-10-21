@@ -4,6 +4,12 @@ from typing import Optional, Dict, Any
 from hashlib import sha256
 from datetime import datetime, timezone
 import re
+import os
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), reload=True)
+
 
 app = FastAPI(title="String Analyzer API - HNG Stage 1")
 
@@ -30,7 +36,7 @@ def analyze_string(value: str) -> Dict[str, Any]:
         "character_frequency_map": char_freq
     }
 
-# Helper to build record
+
 def make_record(value: str) -> Dict[str, Any]:
     props = analyze_string(value)
     created_at = datetime.now(timezone.utc).isoformat()
@@ -42,39 +48,26 @@ def make_record(value: str) -> Dict[str, Any]:
     }
 
 
+from pydantic import BaseModel
+
+class StringInput(BaseModel):
+    value: str
+
 @app.post("/strings", status_code=201)
-async def create_string(payload: dict = Body(...)):
+async def create_string(payload: StringInput):
     """
-    Accept raw JSON body, verify 'value' exists and is string.
-    - Missing 'value' -> 400
-    - value not a string -> 422
-    - duplicate -> 409
-    - success -> 201 with created record
+    Create a new string record with analysis.
+    - 400: Missing 'value' or empty
+    - 409: Duplicate
+    - 422: Invalid type
+    - 201: Success
     """
-
-    if not isinstance(payload, dict):
-  
-        raise HTTPException(status_code=422, detail="Invalid request body")
-
- 
-    if "value" not in payload:
-        raise HTTPException(status_code=400, detail="Missing 'value' field")
-
-    value = payload["value"]
-
-
-    if not isinstance(value, str):
-        raise HTTPException(status_code=422, detail="'value' must be a string")
-
-    cleaned = value.strip()
-    if cleaned == "":
-
+    cleaned = payload.value.strip()
+    if not cleaned:
         raise HTTPException(status_code=400, detail="'value' cannot be empty")
-
 
     h = sha256(cleaned.encode("utf-8")).hexdigest()
 
-  
     if h in database:
         raise HTTPException(status_code=409, detail="String already exists in the system")
 
@@ -134,42 +127,56 @@ async def list_strings(
 
 import re
 
-def parse_nl_query(query: str):
+def parse_nl_query(query: str) -> dict:
     """
-    Parses a simple natural language query into filters.
-    Example: "all single word palindromic strings"
+    Parses a natural language string query into structured filters.
+    Returns a dictionary like:
+    {
+        "is_palindrome": True,
+        "min_length": 3,
+        "max_length": 10,
+        "word_count": 1,
+        "contains_character": "a"
+    }
     """
-    parsed = {}
-
     query = query.lower()
+    filters = {}
 
-    if "palindrome" in query or "palindromic" in query:
-        parsed["is_palindrome"] = True
 
-    if "longer than" in query:
-        match = re.search(r"longer than (\d+)", query)
-        if match:
-            parsed["min_length"] = int(match.group(1))
+    if "palindromic" in query:
+        filters["is_palindrome"] = True
+    elif "not palindromic" in query:
+        filters["is_palindrome"] = False
 
-    if "shorter than" in query:
-        match = re.search(r"shorter than (\d+)", query)
-        if match:
-            parsed["max_length"] = int(match.group(1))
+    word_count_map = {
+        "single": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5
+    }
+    for word, count in word_count_map.items():
+        if f"{word} word" in query:
+            filters["word_count"] = count
+            break
 
-    if "word" in query:
-        match = re.search(r"(\d+)\s*word", query)
-        if match:
-            parsed["word_count"] = int(match.group(1))
 
-    if "containing" in query:
-        match = re.search(r"containing\s+([a-z])", query)
-        if match:
-            parsed["contains_character"] = match.group(1)
+    match = re.search(r"at least (\d+) characters", query)
+    if match:
+        filters["min_length"] = int(match.group(1))
 
-    if not parsed:
-        raise ValueError("No recognizable filters found")
 
-    return parsed
+    match = re.search(r"no more than (\d+) characters", query)
+    if match:
+        filters["max_length"] = int(match.group(1))
+
+    match = re.search(r"(contains|has the letter) ['\"]?([a-z])['\"]?", query)
+    if match:
+        filters["contains_character"] = match.group(2)
+
+    return filters
+
+
 
 
 @app.get("/strings/filter-by-natural-language")
@@ -179,23 +186,19 @@ async def filter_by_natural_language(query: str = Query(..., min_length=1)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Unable to parse natural language query")
 
-    if not parsed:
-        raise HTTPException(status_code=400, detail="Unable to parse natural language query")
-
-   
     results = list(database.values())
 
-    if "is_palindrome" in parsed:
-        results = [r for r in results if r["properties"]["is_palindrome"] == parsed["is_palindrome"]]
-    if "min_length" in parsed:
-        results = [r for r in results if r["properties"]["length"] >= parsed["min_length"]]
-    if "max_length" in parsed:
-        results = [r for r in results if r["properties"]["length"] <= parsed["max_length"]]
-    if "word_count" in parsed:
-        results = [r for r in results if r["properties"]["word_count"] == parsed["word_count"]]
-    if "contains_character" in parsed:
-        ch = parsed["contains_character"]
-        results = [r for r in results if ch in r["value"].lower()]
+    for key, val in parsed.items():
+        if key == "is_palindrome":
+            results = [r for r in results if r["properties"]["is_palindrome"] == val]
+        elif key == "min_length":
+            results = [r for r in results if r["properties"]["length"] >= val]
+        elif key == "max_length":
+            results = [r for r in results if r["properties"]["length"] <= val]
+        elif key == "word_count":
+            results = [r for r in results if r["properties"]["word_count"] == val]
+        elif key == "contains_character":
+            results = [r for r in results if val.lower() in r["value"].lower()]
 
     return {
         "data": results,
@@ -205,6 +208,7 @@ async def filter_by_natural_language(query: str = Query(..., min_length=1)):
             "parsed_filters": parsed
         }
     }
+
 
 
 @app.delete("/strings/{string_value}", status_code=204)
